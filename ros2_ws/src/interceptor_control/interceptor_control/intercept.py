@@ -1,3 +1,9 @@
+# SB-gated revision: default enable_flight=False; no flight validation performed.
+# Start: fresh RC source 1, SB up(-) -> down(+), valid PX4 inputs.
+# Stop: SB not down, stale RC/PX4 inputs, failsafe, or pilot mode takeover.
+# Stop is latched until process restart. No automatic ARM/mode retries.
+# GROUND_READINESS_V2: PX4 final in-flight yaw alignment is not a ground gate.
+# takeoff_height_m is relative to the position captured at mission start.
 #!/usr/bin/env python3
 """
 Interceptor Drone — original mission + proven SITL yaw-only closed-loop mode.
@@ -83,6 +89,7 @@ from enum import Enum, auto
 
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Float32, Float32MultiArray
@@ -93,6 +100,7 @@ from px4_msgs.msg import (
     TrajectorySetpoint,
     VehicleCommand,
     VehicleCommandAck,
+    ManualControlSetpoint,
     VehicleLocalPosition,
     VehicleOdometry,
     VehicleStatus,
@@ -316,6 +324,13 @@ class InterceptNode(Node):
         if self.target_mode == 'fixed_wing' and self.control_mode == 'yaw_only':
             self.target_alt = -1.5  # PX4 NED: 음수는 상승
 
+        self.takeoff_height_m = float(self.declare_parameter(
+            'takeoff_height_m', abs(float(self.target_alt))
+        ).value)
+        if not (math.isfinite(self.takeoff_height_m)
+                and 0.5 <= self.takeoff_height_m <= 5.0):
+            raise ValueError('takeoff_height_m must be within 0.5..5.0 metres')
+
         self.v_approach = self.get_parameter('v_approach').value
         self.v_intercept = self.get_parameter('v_intercept').value
         self.Kp_yaw = self.get_parameter('Kp_yaw').value
@@ -451,6 +466,39 @@ class InterceptNode(Node):
         self.wind_speed_est = None  # 실제 풍속 정보 없음 (미측정)
         self.attitude_disturbed_since = None
 
+        # Configuration is read once. A disabled process never sends flight commands.
+        self._mission_active = False
+        self._mission_stopped = False
+        self._offboard_seen = False
+        self._armed_seen = False
+        self._arm_request_wall = None
+        self._start_nav = None
+        self._sb_rx_wall = None
+        self._sb_sample = None
+        self._sb_publication = None
+        self._sb_down = False
+        self._sb_saw_up = False
+        self._sb_position = None
+        self._status_rx_wall = None
+        self._position_rx_wall = None
+        self._odometry_rx_wall = None
+        self._mission_yaw = 0.0
+        self._start_position_resets = None
+        switch_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST, depth=1,
+        )
+        self.create_subscription(
+            ManualControlSetpoint, '/fmu/out/manual_control_setpoint',
+            self._cb_mission_switch, switch_qos,
+        )
+        self.create_subscription(Bool, '/mission/start', self._cb_mission_start, 1)
+        self.create_subscription(Bool, '/mission/stop', self._cb_mission_stop, 1)
+        self.switch_timer = self.create_timer(0.05, self._mission_guard)
+        self.get_logger().info(
+            f'WAITING enable_flight={self.enable_flight}; SB up -> down to request start'
+        )
         self.timer = self.create_timer(0.1, self._control_loop)
 
         # 비행 비활성화 상태에서 센서 입력 확인용 로그
@@ -459,7 +507,7 @@ class InterceptNode(Node):
         )
 
         self.get_logger().info('=== Mission 3: Balloon Intercept ===')
-        self.get_logger().info(f'  이륙 고도    : {abs(self.target_alt):.1f}m')
+        self.get_logger().info(f'  이륙 고도    : {self.takeoff_height_m:.1f}m')
         self.get_logger().info(f'  접근 속도    : {self.v_approach}m/s')
         self.get_logger().info(f'  요격 속도    : {self.v_intercept}m/s')
         self.get_logger().info(f'  탐색 yaw     : {math.degrees(self.search_yaw_rate):.1f}°/s')
@@ -470,6 +518,192 @@ class InterceptNode(Node):
     # =========================================================================
     
     # ── 고정익: YOLO + Depth 동기화 콜백 ──
+
+    def _sb_fresh(self):
+        return (self._sb_rx_wall is not None
+                and 0.0 <= time.monotonic() - self._sb_rx_wall < 0.5)
+
+    def _cb_mission_switch(self, msg):
+        if (not msg.valid or msg.data_source != 1
+                or not math.isfinite(float(msg.aux1))):
+            self._sb_rx_wall = None
+            self._sb_down = False
+            self._sb_saw_up = False
+            self._mission_guard()
+            return
+        # RC_TIMESTAMP_V3: sample time can move slightly backwards after
+        # DDS time-offset updates. Check publication progress and sample age
+        # within this message instead of requiring globally increasing samples.
+        published = int(msg.timestamp)
+        sample = int(msg.timestamp_sample)
+        age_us = published - sample
+        if published <= 0 or sample <= 0 or not -1000 <= age_us < 500000:
+            self._sb_rx_wall = None
+            self._sb_down = False
+            self._sb_saw_up = False
+            if self._mission_active:
+                self._stop_mission(f'RC sample age invalid: {age_us}us')
+            return
+        previous = self._sb_publication
+        if previous is not None and published <= previous:
+            # Duplicates/out-of-order publications do not refresh the watchdog.
+            return
+        self._sb_publication = published
+        if not self._sb_fresh():
+            self._sb_saw_up = False
+        self._sb_sample = sample
+        self._sb_rx_wall = time.monotonic()
+        aux = float(msg.aux1)
+        position = 'UP' if aux <= -0.7 else ('DOWN' if aux >= 0.7 else 'MIDDLE')
+        self._sb_down = position == 'DOWN'
+        if position != self._sb_position:
+            self.get_logger().info(f'SB={position} aux1={aux:.3f}')
+            self._sb_position = position
+        if position == 'UP':
+            self._sb_saw_up = True
+        self._mission_guard()
+        if self._sb_down and self._sb_saw_up:
+            self._sb_saw_up = False
+            self.get_logger().info('SB_DOWN: mission start requested')
+            self._cb_mission_start(Bool(data=True))
+
+    def _cb_mission_start(self, msg):
+        if not msg.data:
+            return
+        reason = None
+        if not self.enable_flight:
+            reason = 'bench mode (enable_flight=False)'
+        elif self._mission_stopped or self.state == FlightState.DONE:
+            reason = 'mission stopped/finished; restart node to reset'
+        elif self._mission_active or self.state != FlightState.IDLE:
+            reason = 'mission already active'
+        elif not self._sb_fresh() or not self._sb_down:
+            reason = 'fresh SB DOWN input required'
+        else:
+            reason = self._mission_input_error()
+            if reason is None and not self.vehicle_status.pre_flight_checks_pass:
+                reason = 'PX4 preflight checks have not passed'
+            if reason is None and self.vehicle_status.arming_state != VehicleStatus.ARMING_STATE_DISARMED:
+                reason = 'PX4 must be disarmed before start'
+        if reason is not None:
+            self.get_logger().warn(f'START_REJECTED: {reason}')
+            return
+        self._start_nav = self.vehicle_status.nav_state
+        self.takeoff_xy = [float(self.local_pos.x), float(self.local_pos.y)]
+        self._mission_yaw = float(self.local_pos.heading)
+        self.takeoff_z = float(self.local_pos.z)
+        self.target_alt = self.takeoff_z - self.takeoff_height_m
+        self._start_position_resets = (
+            int(getattr(self.local_pos, 'xy_reset_counter', 0)),
+            int(getattr(self.local_pos, 'z_reset_counter', 0)),
+        )
+        self.get_logger().info(
+            f'TAKEOFF_GOAL relative_up={self.takeoff_height_m:.2f}m '
+            f'start_z={self.takeoff_z:.2f} target_z={self.target_alt:.2f} '
+            f'hold_xy={self.takeoff_xy}'
+        )
+        self._mission_active = True
+        self.setpoint_counter = 0
+        self.state = FlightState.PREFLIGHT
+        self.get_logger().info('START_ACCEPTED -> PREFLIGHT')
+
+    def _cb_mission_stop(self, msg):
+        if msg.data and self._mission_active:
+            self._stop_mission('explicit stop request')
+
+    def _stop_mission(self, reason):
+        if self._mission_stopped:
+            return
+        self._mission_active = False
+        self._mission_stopped = True
+        self._sb_saw_up = False
+        self.state = FlightState.DONE
+        self.get_logger().warn(f'ABORTED: {reason}; outputs stopped; restart required')
+
+    def _mission_input_error(self):
+        now = time.monotonic()
+        for name, received, limit in (
+            ('status', self._status_rx_wall, 1.5),
+            ('position', self._position_rx_wall, 0.5),
+            ('odometry', self._odometry_rx_wall, 0.5),
+        ):
+            if received is None or not 0.0 <= now - received < limit:
+                return f'PX4 {name} missing/stale'
+        if self.vehicle_status.failsafe:
+            return 'PX4 failsafe active'
+        pos = self.local_pos
+        # PX4 v1.16.1 heading_good_for_control uses final in-flight mag
+        # alignment, so requiring it before ARM creates a circular condition.
+        # Keep PX4 preflight approval at start/ARM, valid finite position/yaw,
+        # fresh odometry, failsafe checks, and PX4's own command acceptance.
+        if (not pos.xy_valid or not pos.z_valid
+                or not all(math.isfinite(float(v)) for v in
+                           (pos.x, pos.y, pos.z, pos.heading))):
+            return 'PX4 local position/heading invalid'
+        return None
+
+    def _mission_guard(self):
+        if not self._sb_fresh():
+            self._sb_saw_up = False
+        if not self._mission_active:
+            return False
+        if not self._sb_fresh() or not self._sb_down:
+            self._stop_mission('SB released or RC input stale/invalid')
+            return False
+        reason = self._mission_input_error()
+        if reason is not None:
+            self._stop_mission(reason)
+            return False
+        resets = (
+            int(getattr(self.local_pos, 'xy_reset_counter', 0)),
+            int(getattr(self.local_pos, 'z_reset_counter', 0)),
+        )
+        if resets != self._start_position_resets:
+            self._stop_mission('PX4 position frame reset after start')
+            return False
+        if self.state in (FlightState.PREFLIGHT, FlightState.ARMING):
+            pos = self.local_pos
+            moved = math.hypot(float(pos.x) - self.takeoff_xy[0],
+                               float(pos.y) - self.takeoff_xy[1])
+            if moved > 0.75 or abs(float(pos.z) - self.takeoff_z) > 0.75:
+                self._stop_mission('position moved/drifted during ground preparation')
+                return False
+        status = self.vehicle_status
+        nav = status.nav_state
+        if nav == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
+            self._offboard_seen = True
+        else:
+            expected_handover = (
+                self.pending_command == VehicleCommand.VEHICLE_CMD_NAV_LAND
+                and self.state == FlightState.LANDING
+                and nav == VehicleStatus.NAVIGATION_STATE_AUTO_LAND
+            ) or (
+                self.pending_command == VehicleCommand.VEHICLE_CMD_NAV_RETURN_TO_LAUNCH
+                and self.state == FlightState.RTL
+                and nav == VehicleStatus.NAVIGATION_STATE_AUTO_RTL
+            )
+            if expected_handover:
+                # PX4 owns the landing/return now; never reclaim Offboard.
+                self._stop_mission('PX4 accepted requested LAND/RTL handover')
+                return False
+            if self._offboard_seen or nav != self._start_nav:
+                self._stop_mission('PX4 changed mode; relinquishing control')
+                return False
+        armed = status.arming_state == VehicleStatus.ARMING_STATE_ARMED
+        if armed:
+            if self._arm_request_wall is None:
+                self._stop_mission('vehicle armed before mission ARM request')
+                return False
+            self._armed_seen = True
+        elif self._armed_seen:
+            self._stop_mission('PX4 disarmed')
+            return False
+        if (self._arm_request_wall is not None
+                and time.monotonic() - self._arm_request_wall >= 5.0
+                and not (armed and nav == VehicleStatus.NAVIGATION_STATE_OFFBOARD)):
+            self._stop_mission('ARM/Offboard confirmation timeout; no retry')
+            return False
+        return True
 
     def _cb_target_detection(self, msg: TargetDetection):
         self._store_target_pair('detection', msg)
@@ -757,6 +991,7 @@ class InterceptNode(Node):
     def _cb_local_pos(self, msg):
         """PX4 위치 및 지면 기준 속도 정보를 저장한다."""
         self.local_pos = msg
+        self._position_rx_wall = time.monotonic()
         self.last_local_pos_time = self.get_clock().now()
 
         # msg.vx, msg.vy는 기체의 지면 기준 속도이며
@@ -766,6 +1001,8 @@ class InterceptNode(Node):
         """PX4 비행 상태와 ROS 2 수신 시각 저장."""
         self.vehicle_status = msg
         self.last_vehicle_status_time = self.get_clock().now()
+        self._status_rx_wall = time.monotonic()
+        self._mission_guard()
 
     def _cb_command_ack(self, msg):
         """현재 대기 중인 RTL/LAND 명령의 ACK만 저장."""
@@ -1032,6 +1269,7 @@ class InterceptNode(Node):
 
         # 정상 Odometry 수신 시각 저장
         self.last_odometry_time = self.get_clock().now()
+        self._odometry_rx_wall = time.monotonic()
 
         # Roll 계산 (정규화된 쿼터니언 사용)
         sinr = 2.0 * (w * x + y * z)
@@ -1056,6 +1294,8 @@ class InterceptNode(Node):
     def _enter_handover_state(self, new_state: FlightState):
         """RTL 또는 LANDING 진입 시 종료 명령 관련 상태를 초기화한다."""
 
+        if not self._mission_active or self._mission_stopped:
+            return
         if new_state not in (FlightState.RTL, FlightState.LANDING):
             raise ValueError("RTL 또는 LANDING 상태만 허용합니다.")
 
@@ -1128,6 +1368,8 @@ class InterceptNode(Node):
         return int(self.get_clock().now().nanoseconds / 1000)
 
     def _publish_offboard_mode(self, *, position: bool):
+        if not self._mission_guard():
+            return
         msg = OffboardControlMode()
         msg.position = position
         msg.velocity = not position
@@ -1137,7 +1379,13 @@ class InterceptNode(Node):
         msg.timestamp = self._now_us()
         self.offboard_pub.publish(msg)
 
-    def _publish_position_sp(self, x=0.0, y=0.0, z=-5.0, yaw=0.0):
+    def _publish_position_sp(self, x=None, y=None, z=None, yaw=None):
+        if not self._mission_guard():
+            return
+        x = self.takeoff_xy[0] if x is None else x
+        y = self.takeoff_xy[1] if y is None else y
+        z = self.target_alt if z is None else z
+        yaw = self._mission_yaw if yaw is None else yaw
         msg = TrajectorySetpoint()
         msg.position = [float(x), float(y), float(z)]
         msg.velocity = [NAN, NAN, NAN]
@@ -1200,6 +1448,8 @@ class InterceptNode(Node):
         return 0.0
 
     def _publish_velocity_sp(self, vx=0.0, vy=0.0, vz=0.0, yawspeed=0.0):
+        if not self._mission_guard():
+            return
 
         # 풍선 탐색·추적·접근 중에만 고도 제한 적용
         if self.state in (
@@ -1376,6 +1626,8 @@ class InterceptNode(Node):
         )
 
     def _send_command(self, command, param1=0.0, param2=0.0, param7=0.0):
+        if not self._mission_guard():
+            return
         # RTL/LAND 요청만 종료 명령 대기 상태로 등록
         if command in (
             VehicleCommand.VEHICLE_CMD_NAV_RETURN_TO_LAUNCH,
@@ -1499,6 +1751,8 @@ class InterceptNode(Node):
         # ── 비행 활성화 안전장치 ──
         # 기본값 False: PX4 제어 명령을 발행하지 않음
         if not self.enable_flight:
+            return
+        if not self._mission_guard():
             return
 
         # 종료 상태에서는 새로운 Offboard 명령을 발행하지 않음
@@ -1645,14 +1899,13 @@ class InterceptNode(Node):
                 )
 
         elif self.state == FlightState.ARMING:
-            # 이륙 시작 지점의 수평 좌표 저장
-            self.takeoff_xy = [
-                float(self.local_pos.x),
-                float(self.local_pos.y)
-            ]
-
-            # 이륙 기준 고도 저장 (PX4 NED 좌표)
-            self.takeoff_z = float(self.local_pos.z)
+            if (not self.vehicle_status.pre_flight_checks_pass
+                    or self.vehicle_status.arming_state != VehicleStatus.ARMING_STATE_DISARMED):
+                self._stop_mission('arming conditions changed before request')
+                return
+            self._arm_request_wall = time.monotonic()
+            # Preserve the same origin/goal captured before preflight streaming.
+            # The guard aborts if that origin resets or the ground estimate drifts.
 
             self.setpoint_counter = 0
 
@@ -1674,7 +1927,7 @@ class InterceptNode(Node):
             self.state = FlightState.TAKEOFF
             self.get_logger().info(
                 '→ TAKEOFF (ARM/Offboard 확인 대기, '
-                f'목표 {abs(self.target_alt):.1f}m)'
+                f'목표 {self.takeoff_height_m:.1f}m)'
             )
 
         elif self.state == FlightState.TAKEOFF:
@@ -1735,19 +1988,7 @@ class InterceptNode(Node):
             if not (armed and offboard_active):
                 self.setpoint_counter += 1
 
-                # 기존 5초 간격 재시도 유지
-                if self.setpoint_counter % 50 == 0:
-                    if not offboard_active:
-                        self.engage_offboard()
-
-                    if not armed:
-                        self.arm()
-
-                    self.get_logger().warn(
-                        '[TAKEOFF] PX4 승인 대기 '
-                        f'(ARM={armed}, '
-                        f'Offboard={offboard_active})'
-                    )
+                # A single ARM/Offboard request only; guard enforces timeout.
                 return
 
             # 위치 추정이 유효해야 고도 도달 판단
@@ -2422,15 +2663,11 @@ def main():
 
         rclpy.spin(node)
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         if isinstance(node, InterceptNode):
-            # 비행 비활성화 상태에서는 PX4 명령을 보내지 않음
-            if node.enable_flight:
-                node.get_logger().warning(
-                    'Ctrl+C: 비행 종료 요청'
-                )
-                node.land()
-                time.sleep(0.25)
+            # Never send a late LAND command after pilot takeover.
+            node._stop_mission('process stopping')
+            print('STOPPED: no shutdown flight commands', flush=True)
 
         elif isinstance(node, YawClosedLoopSITL):
             if node.enable_flight and node.state in (
@@ -2450,8 +2687,7 @@ def main():
 
         if node is not None:
             node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
