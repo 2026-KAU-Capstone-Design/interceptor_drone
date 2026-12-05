@@ -7,12 +7,23 @@ import re
 import subprocess
 import socket
 import time
+import argparse
 
 
-def audit():
+def audit(prefer_manual=False):
     root=Path(__file__).resolve().parents[1]
     run=Path(os.environ.get('SITL_RUN_DIR',str(root/'runs/fixed_wing_yaw')))
-    records=json.loads((run/'processes.json').read_text())
+    managed=json.loads((run/'processes.json').read_text()) if (run/'processes.json').exists() else {}
+    manual=json.loads((run/'manual_processes.json').read_text()) if (run/'manual_processes.json').exists() else {}
+    records={}
+    for key in ('agent','px4'):
+        for registry in ([manual,managed] if prefer_manual else [managed,manual]):
+            row=registry.get(key)
+            if row:
+                stat=Path(f'/proc/{row["pid"]}/stat')
+                if stat.exists() and stat.read_text().split()[21]==row['starttime']:
+                    records[key]=row;break
+        assert key in records,f'no owned live {key} registered'
     result={'processes':{},'agent_xrce_bind':'0.0.0.0:18888 (not restricted by ROS_LOCALHOST_ONLY)'}
     for key in ('agent','px4'):
         row=records[key];proc=Path(f'/proc/{row["pid"]}')
@@ -22,6 +33,7 @@ def audit():
             'cwd':os.readlink(proc/'cwd'),'ROS_DOMAIN_ID':env.get('ROS_DOMAIN_ID'),
             'ROS_LOCALHOST_ONLY':env.get('ROS_LOCALHOST_ONLY')}
         assert env.get('ROS_DOMAIN_ID')=='81' and env.get('ROS_LOCALHOST_ONLY')=='1'
+        assert Path(result['processes'][key]['exe']).name==('px4' if key=='px4' else 'MicroXRCEAgent')
     sockets=subprocess.check_output(['ss','-uapn'],text=True)
     owned=[line for line in sockets.splitlines() if any(f'pid={records[k]["pid"]},' in line for k in ('agent','px4'))]
     result['sockets']=owned
@@ -51,4 +63,6 @@ def audit():
 
 
 if __name__=='__main__':
-    print(json.dumps(audit(),indent=2))
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--manual',action='store_true',help='prefer foreground-wrapper PID records')
+    print(json.dumps(audit(parser.parse_args().manual),indent=2))

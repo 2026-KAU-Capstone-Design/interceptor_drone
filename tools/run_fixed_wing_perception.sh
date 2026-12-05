@@ -11,6 +11,9 @@ export GZ_SIM_RESOURCE_PATH="$RUN_DIR/models:$GZ_SIM_RESOURCE_PATH"
 export PX4_GZ_WORLD=simple_moving_vtol_target
 mkdir -p "$RUN_DIR"
 cd "$PROJECT_DIR"
+if [ "${1:-}" = agent ] || [ "${1:-}" = px4 ]; then
+  python3 tools/register_sitl_process.py "$1" "$$" "$RUN_DIR"
+fi
 case "${1:-}" in
   agent) exec MicroXRCEAgent udp4 -p 18888 -v 4 ;;
   gazebo)

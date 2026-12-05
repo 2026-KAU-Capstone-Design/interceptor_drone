@@ -85,6 +85,9 @@ python3 tools/sitl_perception_session.py stop
 
 The manager starts the observer by default and rejects duplicate observer/yaw
 controllers. It records process ownership and signals only its own groups.
+Foreground Agent/PX4 wrappers also register PID/start-time in
+`manual_processes.json` so the same connection audit works without the manager.
+Those manual records are used for audit only; they never authorize group killing.
 
 ## Trial control and failure flow
 
