@@ -34,8 +34,15 @@ def audit(prefer_manual=False):
             'ROS_LOCALHOST_ONLY':env.get('ROS_LOCALHOST_ONLY')}
         assert env.get('ROS_DOMAIN_ID')=='81' and env.get('ROS_LOCALHOST_ONLY')=='1'
         assert Path(result['processes'][key]['exe']).name==('px4' if key=='px4' else 'MicroXRCEAgent')
-    sockets=subprocess.check_output(['ss','-uapn'],text=True)
-    owned=[line for line in sockets.splitlines() if any(f'pid={records[k]["pid"]},' in line for k in ('agent','px4'))]
+    deadline=time.monotonic()+20
+    while True:
+        sockets=subprocess.check_output(['ss','-uapn'],text=True)
+        owned=[line for line in sockets.splitlines() if any(f'pid={records[k]["pid"]},' in line for k in ('agent','px4'))]
+        if any('ESTAB' in line and '127.0.0.1:18888' in line and f'pid={records["px4"]["pid"]},' in line for line in owned):
+            break
+        if time.monotonic()>deadline:
+            raise AssertionError('local PX4 XRCE connection missing after startup timeout')
+        time.sleep(.2)
     result['sockets']=owned
     assert any('ESTAB' in line and '127.0.0.1:18888' in line and f'pid={records["px4"]["pid"]},' in line for line in owned),'local PX4 XRCE connection missing'
     binary=Path(os.environ.get('PX4_AUTOPILOT_DIR',str(Path.home()/'dev/PX4-Autopilot')))/'build/px4_sitl_default/bin'
