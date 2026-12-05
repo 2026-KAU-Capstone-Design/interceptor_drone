@@ -145,6 +145,10 @@ class InterceptNode(Node):
         # fixed_wing: 시뮬레이션 고정익 / Depth 거리 측정
         self.declare_parameter('target_mode', 'balloon')
         self.declare_parameter('control_mode', 'yaw_only')
+        self.fixed_image_width = int(self.declare_parameter('fixed_image_width', 1280).value)
+        self.fixed_image_height = int(self.declare_parameter('fixed_image_height', 960).value)
+        if self.fixed_image_width <= 0 or self.fixed_image_height <= 0:
+            raise ValueError('fixed image dimensions must be positive')
 
         # 기본값은 비행 비활성화
         # 명시적으로 허용한 경우에만 ARM 및 이륙 가능
@@ -756,8 +760,8 @@ class InterceptNode(Node):
             and math.isfinite(distance.sync_diff_ms)
             and abs(distance.sync_diff_ms) <= 20.0
             and all(math.isfinite(v) for v in box)
-            and 0 <= detection.x1 < detection.x2 <= 1280
-            and 0 <= detection.y1 < detection.y2 <= 960
+            and 0 <= detection.x1 < detection.x2 <= self.fixed_image_width
+            and 0 <= detection.y1 < detection.y2 <= self.fixed_image_height
         )
 
         if not valid:
@@ -769,8 +773,8 @@ class InterceptNode(Node):
             return
 
         # 유효한 데이터만 기존 IBVS 변수에 반영
-        self.image_w = 1280.0
-        self.image_h = 960.0
+        self.image_w = float(self.fixed_image_width)
+        self.image_h = float(self.fixed_image_height)
 
         self.bbox_dx = (
             (detection.x1 + detection.x2) / 2.0
@@ -790,6 +794,10 @@ class InterceptNode(Node):
         self.lock_on = False
 
         self.target_pair_valid = True
+        self.get_logger().info(
+            f'TARGET_INPUT_ACCEPTED stamp={stamp_ns} class={detection.class_id} '
+            f'distance={distance.distance_m:.3f} age_ms={age_ns / 1e6:.2f} '
+            f'sync_ms={distance.sync_diff_ms:.2f}', throttle_duration_sec=1.0)
         self.last_target_pair_time = self.get_clock().now()
         self.last_bbox_time = self.last_target_pair_time
 

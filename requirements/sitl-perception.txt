@@ -1,0 +1,7 @@
+# ROS and gz bindings remain supplied by Ubuntu/Humble via system-site-packages.
+# Reuse the existing CUDA torch 2.6.0+cu124; do not replace it with a CPU wheel.
+numpy==1.26.4
+scipy==1.11.4
+opencv-python==4.11.0.86
+cffi==1.17.1
+pycparser==3.11
