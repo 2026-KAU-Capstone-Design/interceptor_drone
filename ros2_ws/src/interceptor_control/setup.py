@@ -24,6 +24,7 @@ setup(
         'console_scripts': [
             # 실제 비행 노드
             'intercept = interceptor_control.intercept:main',
+            'sitl_yaw = interceptor_control.sitl_yaw:main',
             'image_probe = interceptor_control.perception.image_probe:main',
             # 개발/테스트용
             'offboard_hover = interceptor_control.offboard_hover:main',

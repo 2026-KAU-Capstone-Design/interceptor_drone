@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 import subprocess
 import sys
+import os
 
 import cv2
 import numpy as np
@@ -44,7 +45,8 @@ def main():
     ap.add_argument('--label', default='stationary')
     ap.add_argument('--motion', action='store_true')
     args = ap.parse_args()
-    out = Path(__file__).resolve().parents[1]/'runs/fixed_wing_perception'
+    out = Path(os.environ.get('SITL_RUN_DIR', str(Path(__file__).resolve().parents[1]/'runs/fixed_wing_yaw')))
+    out.mkdir(parents=True, exist_ok=True)
     rclpy.init()
     n = rclpy.create_node('fixed_wing_passive_probe')
     n.set_parameters([rclpy.parameter.Parameter('use_sim_time', value=True)])

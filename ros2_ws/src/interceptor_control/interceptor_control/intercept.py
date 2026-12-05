@@ -153,6 +153,11 @@ class InterceptNode(Node):
         # 기본값은 비행 비활성화
         # 명시적으로 허용한 경우에만 ARM 및 이륙 가능
         self.declare_parameter('enable_flight', False)
+        self.mission_start_source = str(self.declare_parameter('mission_start_source', 'rc').value)
+        if self.mission_start_source not in ('rc', 'sitl'):
+            raise ValueError('mission_start_source must be rc or sitl')
+        if self.mission_start_source == 'sitl' and not getattr(self, '_allow_sitl_start', False):
+            raise ValueError('SITL start requires the explicit sitl_yaw executable')
         self.declare_parameter('sitl_hover_test', False)
         self.declare_parameter('sitl_hover_sec', 8.0)
         self.declare_parameter('sitl_takeoff_timeout_sec', 30.0)
@@ -528,6 +533,8 @@ class InterceptNode(Node):
                 and 0.0 <= time.monotonic() - self._sb_rx_wall < 0.5)
 
     def _cb_mission_switch(self, msg):
+        if self.mission_start_source != 'rc':
+            return
         if (not msg.valid or msg.data_source != 1
                 or not math.isfinite(float(msg.aux1))):
             self._sb_rx_wall = None
@@ -581,7 +588,7 @@ class InterceptNode(Node):
             reason = 'mission stopped/finished; restart node to reset'
         elif self._mission_active or self.state != FlightState.IDLE:
             reason = 'mission already active'
-        elif not self._sb_fresh() or not self._sb_down:
+        elif self.mission_start_source == 'rc' and (not self._sb_fresh() or not self._sb_down):
             reason = 'fresh SB DOWN input required'
         else:
             reason = self._mission_input_error()
@@ -651,7 +658,7 @@ class InterceptNode(Node):
             self._sb_saw_up = False
         if not self._mission_active:
             return False
-        if not self._sb_fresh() or not self._sb_down:
+        if self.mission_start_source == 'rc' and (not self._sb_fresh() or not self._sb_down):
             self._stop_mission('SB released or RC input stale/invalid')
             return False
         reason = self._mission_input_error()
