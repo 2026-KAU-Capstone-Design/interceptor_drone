@@ -836,9 +836,9 @@ def main():
     parser.add_argument("--bbox-bias-px", type=float, default=0.0)
     parser.add_argument("--near-distance-m", type=float, default=2.0)
 
-    args, _ = parser.parse_known_args()
+    args, ros_args = parser.parse_known_args()
 
-    rclpy.init()
+    rclpy.init(args=ros_args)
     node = YoloLiveDetector(args)
 
     try:

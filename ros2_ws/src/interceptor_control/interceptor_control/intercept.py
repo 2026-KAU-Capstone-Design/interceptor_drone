@@ -83,6 +83,7 @@ yolo_live_detect.py 또는 동등한 감지 노드와 병행 실행해야 합니
 
 import math
 import argparse
+import os
 import time
 from collections import OrderedDict
 from enum import Enum, auto
@@ -94,6 +95,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Float32, Float32MultiArray
 from interceptor_interfaces.msg import TargetDetection, TargetDistance
+from interceptor_control.fixed_wing_lock import FixedWingLock
 
 from px4_msgs.msg import (
     OffboardControlMode,
@@ -145,16 +147,33 @@ class InterceptNode(Node):
         # fixed_wing: 시뮬레이션 고정익 / Depth 거리 측정
         self.declare_parameter('target_mode', 'balloon')
         self.declare_parameter('control_mode', 'yaw_only')
+        self.fixed_image_width = int(self.declare_parameter('fixed_image_width', 1280).value)
+        self.fixed_image_height = int(self.declare_parameter('fixed_image_height', 960).value)
+        if self.fixed_image_width <= 0 or self.fixed_image_height <= 0:
+            raise ValueError('fixed image dimensions must be positive')
+        self.fixed_wing_lock = FixedWingLock(
+            self.declare_parameter('fixed_wing_lock_required', 5).value,
+            self.declare_parameter('fixed_wing_center_on_ratio', 0.10).value,
+            self.declare_parameter('fixed_wing_center_off_ratio', 0.15).value,
+            self.declare_parameter('fixed_wing_lock_min_distance', 3.0).value,
+            self.declare_parameter('fixed_wing_lock_max_distance', 15.0).value,
+        )
 
         # 기본값은 비행 비활성화
         # 명시적으로 허용한 경우에만 ARM 및 이륙 가능
         self.declare_parameter('enable_flight', False)
+        self.mission_start_source = str(self.declare_parameter('mission_start_source', 'rc').value)
+        if self.mission_start_source not in ('rc', 'sitl', 'sitl_topic'):
+            raise ValueError('mission_start_source must be rc, sitl or sitl_topic')
+        if self.mission_start_source == 'sitl' and not getattr(self, '_allow_sitl_start', False):
+            raise ValueError('SITL start requires the explicit sitl_yaw executable')
         self.declare_parameter('sitl_hover_test', False)
         self.declare_parameter('sitl_hover_sec', 8.0)
         self.declare_parameter('sitl_takeoff_timeout_sec', 30.0)
         # SITL 저속 접근 시험
         self.declare_parameter('sitl_approach_test', False)
         self.declare_parameter('sitl_approach_sec', 30.0)
+        self.declare_parameter('sitl_lock_wait_sec', 15.0)
         self.declare_parameter('sitl_approach_speed', 1.5)
         self.declare_parameter('sitl_approach_max_travel', 1.0)
         self.declare_parameter('sitl_approach_stop_dist', 3.0)
@@ -268,10 +287,23 @@ class InterceptNode(Node):
         self.sitl_approach_test = bool(
             self.get_parameter('sitl_approach_test').value
         )
+        if self.mission_start_source == 'sitl_topic' and not (
+            self.target_mode == 'fixed_wing'
+            and (self.sitl_yaw_test or self.sitl_approach_test)
+            and self.get_parameter('use_sim_time').value is True
+            and os.getenv('ROS_DOMAIN_ID') == '81'
+            and os.getenv('ROS_LOCALHOST_ONLY') == '1'
+        ):
+            raise ValueError(
+                'sitl_topic requires fixed_wing, use_sim_time=true, a SITL trial, '
+                'ROS_DOMAIN_ID=81 and ROS_LOCALHOST_ONLY=1')
         self.sitl_approach_sec = max(
             1.0,
             float(self.get_parameter('sitl_approach_sec').value)
         )
+        self.sitl_lock_wait_sec = float(self.get_parameter('sitl_lock_wait_sec').value)
+        if not math.isfinite(self.sitl_lock_wait_sec) or self.sitl_lock_wait_sec <= 0:
+            raise ValueError('sitl_lock_wait_sec must be finite and > 0')
         self.sitl_approach_speed = max(
             0.0,
             min(
@@ -302,6 +334,7 @@ class InterceptNode(Node):
         )
 
         self.sitl_approach_t0 = None
+        self.sitl_lock_wait_t0 = None
         self.sitl_approach_start_xy = None
         self.sitl_approach_started = False
 
@@ -454,6 +487,7 @@ class InterceptNode(Node):
 
         # 동기화된 데이터만 제어에 사용하기 위한 상태
         self.target_pair_valid = False
+        self.last_accepted_target_stamp_ns = None
 
         # ── 자세/풍속 ──
         self.yaw_rad = 0.0
@@ -479,6 +513,11 @@ class InterceptNode(Node):
         self._sb_down = False
         self._sb_saw_up = False
         self._sb_position = None
+        self._sitl_topic_seen_false = False
+        self._sitl_topic_level = False
+        self._sitl_topic_last_rx = None
+        self._sitl_topic_authorized = False
+        self.sitl_topic_timeout_sec = 0.5
         self._status_rx_wall = None
         self._position_rx_wall = None
         self._odometry_rx_wall = None
@@ -495,10 +534,17 @@ class InterceptNode(Node):
         )
         self.create_subscription(Bool, '/mission/start', self._cb_mission_start, 1)
         self.create_subscription(Bool, '/mission/stop', self._cb_mission_stop, 1)
+        if self.mission_start_source == 'sitl_topic':
+            self.create_subscription(
+                Bool, '/sitl/mission_enable', self._cb_sitl_topic_enable, 10)
         self.switch_timer = self.create_timer(0.05, self._mission_guard)
-        self.get_logger().info(
-            f'WAITING enable_flight={self.enable_flight}; SB up -> down to request start'
-        )
+        if self.mission_start_source == 'sitl_topic':
+            self.get_logger().info(
+                f'WAITING enable_flight={self.enable_flight}; '
+                '/sitl/mission_enable false -> true, then 10 Hz heartbeat required')
+        else:
+            self.get_logger().info(
+                f'WAITING enable_flight={self.enable_flight}; SB up -> down to request start')
         self.timer = self.create_timer(0.1, self._control_loop)
 
         # 비행 비활성화 상태에서 센서 입력 확인용 로그
@@ -524,6 +570,8 @@ class InterceptNode(Node):
                 and 0.0 <= time.monotonic() - self._sb_rx_wall < 0.5)
 
     def _cb_mission_switch(self, msg):
+        if self.mission_start_source != 'rc':
+            return
         if (not msg.valid or msg.data_source != 1
                 or not math.isfinite(float(msg.aux1))):
             self._sb_rx_wall = None
@@ -577,7 +625,9 @@ class InterceptNode(Node):
             reason = 'mission stopped/finished; restart node to reset'
         elif self._mission_active or self.state != FlightState.IDLE:
             reason = 'mission already active'
-        elif not self._sb_fresh() or not self._sb_down:
+        elif self.mission_start_source == 'sitl_topic' and not self._sitl_topic_authorized:
+            reason = 'fresh false-to-true /sitl/mission_enable edge required'
+        elif self.mission_start_source == 'rc' and (not self._sb_fresh() or not self._sb_down):
             reason = 'fresh SB DOWN input required'
         else:
             reason = self._mission_input_error()
@@ -610,6 +660,42 @@ class InterceptNode(Node):
     def _cb_mission_stop(self, msg):
         if msg.data and self._mission_active:
             self._stop_mission('explicit stop request')
+
+    def _cb_sitl_topic_enable(self, msg):
+        if self.mission_start_source != 'sitl_topic':
+            return
+        now = time.monotonic()
+        if not msg.data:
+            if self._mission_active:
+                self._log_sitl_topic_stop('FALSE_MESSAGE', msg.data, now)
+            if self._mission_active and self.state in (
+                FlightState.SEARCH, FlightState.TRACK, FlightState.INTERCEPT
+            ):
+                # While Offboard is still owned, replace any prior motion setpoint.
+                self._publish_velocity_sp()
+            self._sitl_topic_seen_false = True
+            self._sitl_topic_level = False
+            self._sitl_topic_last_rx = now
+            if self._mission_active:
+                self._stop_mission('SITL topic disabled')
+            return
+        rising = self._sitl_topic_seen_false and not self._sitl_topic_level
+        self._sitl_topic_level = True
+        self._sitl_topic_last_rx = now
+        if rising and not self._mission_stopped:
+            self._sitl_topic_authorized = True
+            try:
+                self._cb_mission_start(msg)
+            finally:
+                self._sitl_topic_authorized = False
+
+    def _log_sitl_topic_stop(self, cause, raw_data, now):
+        age_ms = (None if self._sitl_topic_last_rx is None else
+                  (now - self._sitl_topic_last_rx) * 1000.0)
+        self.get_logger().warning(
+            f'SITL_TOPIC_STOP cause={cause} raw_data={raw_data!r} '
+            f'heartbeat_age_ms={age_ms} state={self.state.name} '
+            f'clock=monotonic')
 
     def _stop_mission(self, reason):
         if self._mission_stopped:
@@ -647,7 +733,19 @@ class InterceptNode(Node):
             self._sb_saw_up = False
         if not self._mission_active:
             return False
-        if not self._sb_fresh() or not self._sb_down:
+        if self.mission_start_source == 'sitl_topic':
+            now = time.monotonic()
+            age = (None if self._sitl_topic_last_rx is None else
+                   now - self._sitl_topic_last_rx)
+            if not self._sitl_topic_level:
+                self._log_sitl_topic_stop('INTERNAL_DISABLED', False, now)
+                self._stop_mission('SITL topic internally disabled')
+                return False
+            if age is None or not 0.0 <= age < self.sitl_topic_timeout_sec:
+                self._log_sitl_topic_stop('HEARTBEAT_TIMEOUT', self._sitl_topic_level, now)
+                self._stop_mission('SITL topic heartbeat timed out')
+                return False
+        if self.mission_start_source == 'rc' and (not self._sb_fresh() or not self._sb_down):
             self._stop_mission('SB released or RC input stale/invalid')
             return False
         reason = self._mission_input_error()
@@ -711,12 +809,36 @@ class InterceptNode(Node):
     def _cb_target_distance(self, msg: TargetDistance):
         self._store_target_pair('distance', msg)
 
+    def _update_fixed_wing_lock(self, valid, reason='INVALID_DATA'):
+        previous_count = self.fixed_wing_lock.count
+        changed, release_reason = self.fixed_wing_lock.update(
+            valid, self.distance_m, self.bbox_dx, self.bbox_dy,
+            self.fixed_image_width, self.fixed_image_height, reason)
+        self.lock_on = self.fixed_wing_lock.locked
+        if not changed and previous_count > 0 and self.fixed_wing_lock.count == 0:
+            self.get_logger().info(
+                f'LOCK_STREAK_RESET reason={release_reason} previous_count={previous_count} '
+                f'distance={self.distance_m:.3f} bbox_dx={self.bbox_dx:.1f} '
+                f'bbox_dy={self.bbox_dy:.1f}')
+        if changed:
+            event = 'LOCK_ACQUIRED' if self.lock_on else 'LOCK_RELEASED'
+            detail = '' if self.lock_on else f' reason={release_reason}'
+            self.get_logger().info(
+                f'{event}{detail} distance={self.distance_m:.3f} '
+                f'bbox_dx={self.bbox_dx:.1f} bbox_dy={self.bbox_dy:.1f} '
+                f'consecutive={self.fixed_wing_lock.count}')
+
     def _store_target_pair(self, kind, msg):
         # ROS Header의 촬영 시각을 나노초로 변환
         stamp = msg.header.stamp
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
 
         if stamp_ns <= 0:
+            self._update_fixed_wing_lock(False)
+            self.target_pair_valid = False
+            self.detected = False
+            self.distance_m = -1.0
+            self.last_bbox_time = None
             return
 
         # 같은 촬영 시각을 가진 메시지를 하나로 묶음
@@ -751,26 +873,27 @@ class InterceptNode(Node):
             and distance.valid
             and detection.header.frame_id == distance.header.frame_id
             and 0 <= age_ns <= self.target_data_age_limit_ns
+            and (self.last_accepted_target_stamp_ns is None or stamp_ns > self.last_accepted_target_stamp_ns)
             and math.isfinite(distance.distance_m)
             and 0.3 < distance.distance_m < 20.0
             and math.isfinite(distance.sync_diff_ms)
             and abs(distance.sync_diff_ms) <= 20.0
             and all(math.isfinite(v) for v in box)
-            and 0 <= detection.x1 < detection.x2 <= 1280
-            and 0 <= detection.y1 < detection.y2 <= 960
+            and 0 <= detection.x1 < detection.x2 <= self.fixed_image_width
+            and 0 <= detection.y1 < detection.y2 <= self.fixed_image_height
         )
 
         if not valid:
+            self._update_fixed_wing_lock(False)
             self.target_pair_valid = False
             self.detected = False
-            self.lock_on = False
             self.distance_m = -1.0
             self.last_bbox_time = None
             return
 
         # 유효한 데이터만 기존 IBVS 변수에 반영
-        self.image_w = 1280.0
-        self.image_h = 960.0
+        self.image_w = float(self.fixed_image_width)
+        self.image_h = float(self.fixed_image_height)
 
         self.bbox_dx = (
             (detection.x1 + detection.x2) / 2.0
@@ -786,10 +909,15 @@ class InterceptNode(Node):
         self.distance_m = float(distance.distance_m)
         self.near_2m = self.distance_m <= 2.0
 
-        # 아직 자동 접근을 허용하지 않음
-        self.lock_on = False
-
         self.target_pair_valid = True
+        self.last_accepted_target_stamp_ns = stamp_ns
+        self._update_fixed_wing_lock(True)
+        self.get_logger().info(
+            f'TARGET_INPUT_ACCEPTED stamp={stamp_ns} class={detection.class_id} '
+            f'distance={distance.distance_m:.3f} age_ms={age_ns / 1e6:.2f} '
+            f'sync_ms={distance.sync_diff_ms:.2f} target_pair_valid=True '
+            f'lock_count={self.fixed_wing_lock.count} lock_on={self.lock_on}',
+            throttle_duration_sec=1.0)
         self.last_target_pair_time = self.get_clock().now()
         self.last_bbox_time = self.last_target_pair_time
 
@@ -805,6 +933,7 @@ class InterceptNode(Node):
             f'[OBSERVE] '
             f'mode={self.target_mode} '
             f'valid={valid} '
+            f'target_pair_valid={self.target_pair_valid if self.target_mode == "fixed_wing" else "n/a"} '
             f'class={self.target_class_id} '
             f'dx={self.bbox_dx:.1f}px '
             f'dy={self.bbox_dy:.1f}px '
@@ -924,6 +1053,8 @@ class InterceptNode(Node):
         )
 
         if not basic_valid:
+            if self.target_mode == 'fixed_wing':
+                self._update_fixed_wing_lock(False, 'DATA_TIMEOUT' if not self._is_detection_fresh() else 'INVALID_DATA')
             return False
 
         # 풍선 모드: 기존 BBox 기반 검출 및 거리 추정 사용
@@ -936,20 +1067,25 @@ class InterceptNode(Node):
         # 고정익 모드: 동기화된 YOLO + Depth 데이터만 사용
         if self.target_mode == 'fixed_wing':
             if not self.target_pair_valid:
+                self._update_fixed_wing_lock(False)
                 return False
 
             if self.last_target_pair_time is None:
+                self._update_fixed_wing_lock(False, 'DATA_TIMEOUT')
                 return False
 
             elapsed = (
                 self.get_clock().now() - self.last_target_pair_time
             ).nanoseconds / 1e9
 
-            return (
+            fresh = (
                 0.0 <= elapsed <= self.target_pair_timeout_sec
                 and math.isfinite(self.distance_m)
                 and 0.3 < self.distance_m < 20.0
             )
+            if not fresh:
+                self._update_fixed_wing_lock(False, 'DATA_TIMEOUT' if not 0.0 <= elapsed <= self.target_pair_timeout_sec else 'INVALID_DATA')
+            return fresh
 
         return False
 
@@ -1743,6 +1879,25 @@ class InterceptNode(Node):
 
         return vx_ned, vy_ned, vz, yaw_rate
 
+    def _fixed_wing_lock_wait_expired(self):
+        """Stop a fixed-wing trial that never reaches its first Lock-on."""
+        if not (
+            self.target_mode == 'fixed_wing'
+            and self.sitl_approach_test
+            and not self.sitl_approach_started
+            and self.sitl_lock_wait_t0 is not None
+            and self.state in (FlightState.SEARCH, FlightState.TRACK)
+            and time.monotonic() - self.sitl_lock_wait_t0 >= self.sitl_lock_wait_sec
+        ):
+            return False
+        self._ibvs_approach_end_reason = 'LOCK_WAIT_TIMEOUT'
+        self._ibvs_approach_end_xy = None
+        self.get_logger().info('[SITL/APPROACH] Lock-on 대기 시간 종료 → RTL')
+        self._publish_velocity_sp()
+        self.state = FlightState.RTL
+        self.handover_command_sent = False
+        return True
+
     # =========================================================================
     # 제어 루프 (10 Hz)
     # =========================================================================
@@ -1810,7 +1965,10 @@ class InterceptNode(Node):
                     self.handover_command_sent = False
                     return
 
-        # SITL 접근 시험: 시간 초과 시 RTL
+        if self._fixed_wing_lock_wait_expired():
+            return
+
+        # SITL 접근 시험: 실제 접근을 시작한 후의 시간 초과 시 RTL
         if (
             self.sitl_approach_test
             and self.sitl_approach_t0 is not None
@@ -2028,10 +2186,17 @@ class InterceptNode(Node):
                     )
 
                 if self.sitl_approach_test:
-                    self.sitl_approach_t0 = time.monotonic()
+                    if self.target_mode == 'fixed_wing':
+                        self.sitl_lock_wait_t0 = time.monotonic()
+                        self.sitl_approach_t0 = None
+                    else:
+                        self.sitl_approach_t0 = time.monotonic()
                     self.sitl_approach_start_xy = None
                     self.sitl_approach_started = False
                     self.get_logger().info(
+                        '[SITL/APPROACH] Lock-on 대기 시작 '
+                        f'({self.sitl_lock_wait_sec:.1f}초)'
+                        if self.target_mode == 'fixed_wing' else
                         '[SITL/APPROACH] 접근 시험 시작 '
                         f'({self.sitl_approach_sec:.1f}초)'
                     )
@@ -2238,6 +2403,8 @@ class InterceptNode(Node):
                         self.local_pos.y
                     )
                     self.sitl_approach_started = True
+                    if self.target_mode == 'fixed_wing':
+                        self.sitl_approach_t0 = time.monotonic()
 
                     self.get_logger().info(
                         '[SITL/APPROACH] '
