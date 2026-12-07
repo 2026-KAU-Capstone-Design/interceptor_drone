@@ -12,7 +12,7 @@ def setup(context):
     controller = LaunchConfiguration('controller').perform(context)
     trial = LaunchConfiguration('trial').perform(context)
     log_path = LaunchConfiguration('log_path').perform(context)
-    if controller not in ('observer', 'sitl') or trial not in ('observe', 'hover', 'yaw'):
+    if controller not in ('bridge', 'observer', 'sitl') or trial not in ('observe', 'hover', 'yaw'):
         raise ValueError('invalid controller or trial')
     base = f'/world/{world}/model/{model}/link/camera_link/sensor/IMX214'
     bridges = [
@@ -27,7 +27,8 @@ def setup(context):
                   arguments=[f'{gz}@{ros_type}[{gz_type}' for gz, _, ros_type, gz_type in bridges],
                   remappings=[(gz, ros) for gz, ros, _, _ in bridges],
                   parameters=[{'use_sim_time': True}])]
-    nodes.append(Node(package='interceptor_control', executable='sitl_yaw' if controller=='sitl' else 'intercept',
+    if controller != 'bridge':
+        nodes.append(Node(package='interceptor_control', executable='sitl_yaw' if controller=='sitl' else 'intercept',
                       name='intercept', output='screen', parameters=[{
                           'use_sim_time': True, 'target_mode': 'fixed_wing',
                           'control_mode': 'yaw_only', 'enable_flight': controller=='sitl' and trial!='observe',

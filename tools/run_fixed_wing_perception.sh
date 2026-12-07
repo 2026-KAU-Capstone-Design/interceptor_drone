@@ -14,9 +14,18 @@ cd "$PROJECT_DIR"
 if [ "${1:-}" = agent ] || [ "${1:-}" = px4 ]; then
   python3 tools/register_sitl_process.py "$1" "$$" "$RUN_DIR"
 fi
-case "${1:-}" in
-  agent) exec MicroXRCEAgent udp4 -p 18888 -v 4 ;;
-  gazebo)
+WORLD_TOPIC=/world/simple_moving_vtol_target/stats
+
+world_running() {
+  local topics
+  if ! topics="$(timeout 5 gz topic -l 2>/dev/null)"; then
+    echo "[gazebo] Cannot query Gazebo topics in GZ_PARTITION=$GZ_PARTITION" >&2
+    return 2
+  fi
+  [[ "$topics" == *"$WORLD_TOPIC"* ]]
+}
+
+prepare_gazebo_world() {
     python3 tools/prepare_sitl_assets.py "$PX4_DIR" "$RUN_DIR"
     # Runtime copy preserves the tracked world and all PX4 local modifications.
     python3 - "$PROJECT_DIR" "$RUN_DIR" <<'PY'
@@ -29,9 +38,73 @@ w.find('include/pose').text = '8 0 1.2 0 0 3.14159265359'
 w.find('wind/linear_velocity').text = '0 0 0'
 t.write(run/'simple_moving_vtol_target.sdf', encoding='unicode')
 PY
+}
+
+case "${1:-}" in
+  agent) exec MicroXRCEAgent udp4 -p 18888 -v 4 ;;
+  gazebo)
+    prepare_gazebo_world
     unset DISPLAY
     export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
     exec gz sim -r -s --headless-rendering "$RUN_DIR/simple_moving_vtol_target.sdf" ;;
+  gui)
+    if world_running; then
+      exec gz sim -g
+    else
+      status=$?
+      if (( status == 2 )); then exit 2; fi
+      echo "[gazebo] No running simple_moving_vtol_target server in GZ_PARTITION=$GZ_PARTITION" >&2
+      exit 1
+    fi ;;
+  gazebo-gui)
+    if world_running; then
+      echo "[gazebo] simple_moving_vtol_target server already running in GZ_PARTITION=$GZ_PARTITION; use 'gui'" >&2
+      exit 1
+    else
+      status=$?
+      if (( status == 2 )); then exit 2; fi
+    fi
+    prepare_gazebo_world
+    server_pid=
+    gui_pid=
+    cleanup_gazebo_gui() {
+      trap - EXIT INT TERM
+      # Each setsid child owns its own process group; never signal other Gazebo sessions.
+      if [[ -n "$gui_pid" ]]; then
+        kill -TERM -- "-$gui_pid" 2>/dev/null || true
+        wait "$gui_pid" 2>/dev/null || true
+      fi
+      if [[ -n "$server_pid" ]]; then
+        kill -TERM -- "-$server_pid" 2>/dev/null || true
+        wait "$server_pid" 2>/dev/null || true
+      fi
+    }
+    trap cleanup_gazebo_gui EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    setsid env -u DISPLAY __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+      gz sim -r -s --headless-rendering "$RUN_DIR/simple_moving_vtol_target.sdf" &
+    server_pid=$!
+    ready=false
+    for _ in {1..40}; do
+      if ! kill -0 "$server_pid" 2>/dev/null; then
+        echo '[gazebo] Headless server exited before it was ready' >&2
+        exit 1
+      fi
+      if world_running; then
+        ready=true
+        break
+      fi
+      sleep 0.5
+    done
+    if [[ "$ready" != true ]]; then
+      echo '[gazebo] Headless server did not publish its world topic in time' >&2
+      exit 1
+    fi
+    echo '[gazebo] Server ready; opening GUI'
+    setsid gz sim -g &
+    gui_pid=$!
+    wait "$gui_pid" ;;
   px4)
     mkdir -p "$RUN_DIR/px4"
     export PX4_GZ_STANDALONE=1 PX4_SIM_MODEL=gz_x500_depth PX4_SYS_AUTOSTART=4002
@@ -55,5 +128,5 @@ PY
   depth)
     exec "$PROJECT_DIR/.venv-sitl/bin/python" "$PROJECT_DIR/tools/sitl_depth_distance.py" \
       --ros-args -p use_sim_time:=true ;;
-  *) echo 'usage: bash tools/run_fixed_wing_perception.sh {agent|gazebo|px4|ros|yaw|yolo|depth}' >&2; exit 2 ;;
+  *) echo 'usage: bash tools/run_fixed_wing_perception.sh {agent|gazebo|gui|gazebo-gui|px4|ros|yaw|yolo|depth}' >&2; exit 2 ;;
 esac
